@@ -56,6 +56,46 @@ curl --fail http://127.0.0.1:18252/api/auth/login \
 
 调优字段为 `harmonics`。可查阅 `backend/src/domain/algorithm.py` 中的拟合、指标和导出字段。`fixture.py` 固定模拟数据随机种子，作业保存输入哈希及算法参数。演示数据用于验证代码和交接流程，门槛为该模拟团队的验收设置。
 
+## 换潮位钟后的放单（换钟放单）
+
+靠泊班换上新的潮位钟后，已获批曲线仍按旧钟读数解释，不重算曲线。换钟放单把新钟读数按“同一潮次唯一的分钟偏移”换算回旧钟坐标，并决定是否另放复查单。规则在 `backend/src/domain/clockchange.py` 与 `backend/src/domain/ledger.py` 中唯一实现，存储层只做事务持久化。
+
+判定口径：
+
+1. 同一潮次共用一个分钟偏移；时钟按 745 分钟一个周期首尾回绕。迟到的对钟记录各给一个偏移范围，所有范围取交集得到当前“可行偏移”，后到的对钟只会收窄交集。
+2. 旧钟已领的复查照做，继续占住原分钟；落在原量程内的新钟读数由原曲线流程覆盖，不另放单。
+3. 新钟分钟只有在**所有可行偏移下都超原量程、且回绕后的目标分钟都没被领过**时才放单。
+4. 偏移交集无解，或不同偏移下判定分歧（部分可放、部分在量程内或撞占用），一律挂起；后续对钟收窄或占用变化会自动重判挂起单。已放单若因新对钟/新占用失去依据，会撤回并把补录回挂，原单号不复用。
+5. 补录与领单并发时，以潮次行锁（`SELECT ... FOR UPDATE`）串行化，按落账那一刻的可行偏移与占用判定。
+6. 按单号可回读领单时的曲线、可行偏移依据、占用分钟与完整事件线索（`lineage`）。
+
+接口（写操作限 analyst，领单限 reviewer，读接口任意已登录角色）：
+
+| 方法与路径 | 作用 |
+|---|---|
+| `POST /api/clock-cycles` | 登记潮次，绑定一条**已审核通过**的曲线运行，原量程取该曲线观测分钟 |
+| `POST /api/clock-cycles/{id}/syncs` | 录入一条迟到对钟偏移范围（端点可空表示开区间） |
+| `POST /api/clock-cycles/{id}/legacy-claims` | 导入旧钟已领复查，占住原分钟 |
+| `POST /api/clock-cycles/{id}/backfills` | 新钟补录落账，返回 released/suspended/in_range/conflict |
+| `POST /api/clock-cycles/{id}/orders/{no}/claim` | 领单；落账时按当前偏移与占用再校验并固化依据 |
+| `GET /api/clock-cycles/{id}/orders/{no}` | 按单号回读曲线与偏移依据、占用分钟、线索 |
+| `GET /api/clock-cycles/{id}` | 潮次视图：可行偏移、对钟范围、占用分钟、单据/补录计数 |
+
+补录与单据状态、可行偏移、对钟范围分别落 `clock_backfills`、`clock_orders`、`clock_syncs` 表，事件线索落 `clock_events`，迁移见 `backend/migrations/003_*.sql` 与 `004_*.sql`。
+
+## 测试
+
+纯后端规则与编排均有 pytest 覆盖，内存仓库版本无需 PostgreSQL/Redis：
+
+```bash
+cd backend
+python -m pytest -q
+```
+
+- `tests/test_clockchange.py`：回绕、范围交集、三态判定、放单/挂起/撤回、并发串行化等领域规则。
+- `tests/test_clock_service.py`：回放重建账本、差异落库、领单复核、按单号回读的服务编排。
+- `tests/test_clock_http.py`：FastAPI 路由、鉴权角色、入参校验与端到端状态流转。
+
 ## 源码
 
 - `backend/src/domain/` 定义观测、算法、复核门槛和样本。
